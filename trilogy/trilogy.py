@@ -12,7 +12,7 @@ import astropy.io.fits as fits
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw
-from scipy.optimize import golden
+from scipy.optimize import brentq
 
 # Luminance weights (D65: red boosted, blue muted)
 LUMINANCE_WEIGHTS = {"R": 0.212671, "G": 0.715160, "B": 0.072169}
@@ -60,6 +60,7 @@ class TrilogyConfig:
 
     # Output options
     legend: bool = False  # Add legend to image
+    verbose: bool = True  # Print progress and diagnostic messages
 
     # Auto-adjustment
     auto_adjust: bool = True  # Automatically adjust problematic parameters
@@ -158,6 +159,7 @@ def determine_scaling(
     noisesig: float = 1.0,
     correctbias: bool = False,
     noisesig0: float = 2.0,
+    verbose: bool = True,
 ) -> tuple[float, float, float]:
     """Determine data values (x0, x1, x2) to scale to (0, noiselum, 1)."""
     data_flat = data.ravel()
@@ -167,11 +169,12 @@ def determine_scaling(
     valid_pixels = len(data_valid)
     nan_percentage = ((total_pixels - valid_pixels) / max(total_pixels, 1)) * 100.0
 
-    if nan_percentage > 10.0:
+    if verbose and nan_percentage > 10.0:
         print(f"  ⚠️  Warning: {nan_percentage:.1f}% of pixels are NaN/Inf")
 
     if valid_pixels == 0:
-        print("  ❌ Error: All pixels are NaN/Inf - cannot determine scaling")
+        if verbose:
+            print("  ❌ Error: All pixels are NaN/Inf - cannot determine scaling")
         return (0.0, 1.0, 100.0)
 
     data_sorted = np.sort(data_valid)
@@ -186,28 +189,32 @@ def auto_adjust_parameters(
 ) -> TrilogyConfig:
     """Automatically adjust problematic parameters while preserving user intent."""
     adjusted = False
+    verbose = config.verbose
 
     noiselum = config.noiselums.get(channel, config.noiselum)
 
     if noiselum > 1.5:
-        print(f"  ⚠️  noiselum={noiselum:.2f} is very high, may cause numerical issues")
-        print("  ℹ️  Auto-adjusting to noiselum=0.5 for better results")  # noqa: RUF001
+        if verbose:
+            print(f"  ⚠️  noiselum={noiselum:.2f} is very high, may cause numerical issues")
+            print("  ℹ️  Auto-adjusting to noiselum=0.5 for better results")  # noqa: RUF001
         if config.noiselums:
             config.noiselums[channel] = 0.5
         else:
             config.noiselum = 0.5
         adjusted = True
     elif 0.95 < noiselum <= 1.5:
-        print(f"  ⚠️  noiselum={noiselum:.2f} is close to 1.0, may cause numerical issues")
-        print("  ℹ️  Auto-adjusting to noiselum=0.15 for better results")  # noqa: RUF001
+        if verbose:
+            print(f"  ⚠️  noiselum={noiselum:.2f} is close to 1.0, may cause numerical issues")
+            print("  ℹ️  Auto-adjusting to noiselum=0.15 for better results")  # noqa: RUF001
         if config.noiselums:
             config.noiselums[channel] = 0.15
         else:
             config.noiselum = 0.15
         adjusted = True
     elif noiselum < 0.01:
-        print(f"  ⚠️  noiselum={noiselum:.4f} is very low, image may be too bright")
-        print("  ℹ️  Auto-adjusting to noiselum=0.15 for better results")  # noqa: RUF001
+        if verbose:
+            print(f"  ⚠️  noiselum={noiselum:.4f} is very low, image may be too bright")
+            print("  ℹ️  Auto-adjusting to noiselum=0.15 for better results")  # noqa: RUF001
         if config.noiselums:
             config.noiselums[channel] = 0.15
         else:
@@ -215,62 +222,88 @@ def auto_adjust_parameters(
         adjusted = True
 
     if config.noisesig < 0.1:
-        print(f"  ⚠️  noisesig={config.noisesig:.3f} is very low")
-        print("  ℹ️  Auto-adjusting to noisesig=1.0 for better results")  # noqa: RUF001
+        if verbose:
+            print(f"  ⚠️  noisesig={config.noisesig:.3f} is very low")
+            print("  ℹ️  Auto-adjusting to noisesig=1.0 for better results")  # noqa: RUF001
         config.noisesig = 1.0
         adjusted = True
     elif config.noisesig > 100:
-        print(f"  ⚠️  noisesig={config.noisesig:.1f} is very high")
-        print("  ℹ️  Auto-adjusting to noisesig=50 for better results")  # noqa: RUF001
+        if verbose:
+            print(f"  ⚠️  noisesig={config.noisesig:.1f} is very high")
+            print("  ℹ️  Auto-adjusting to noisesig=50 for better results")  # noqa: RUF001
         config.noisesig = 50.0
         adjusted = True
 
+    # Check for constant/empty data in a scale-invariant way (so surveys in small
+    # physical units like KiDS ~1e-11 Jy/pix are not misclassified as near-zero).
     data_range = data_stats.max_val - data_stats.min_val
-    if data_range < 1e-10:
-        print(f"  ⚠️  Data range is extremely small ({data_range:.2e})")
-        print("  ℹ️  Image may appear blank - check input data")  # noqa: RUF001
-    elif abs(data_stats.mean) < 1e-10 and abs(data_stats.std) < 1e-10:
-        print("  ⚠️  Data appears to be all zeros or near-zero")
-        print("  ℹ️  Auto-adjusting satpercent for better contrast")  # noqa: RUF001
+    if data_range <= 0.0:
+        if verbose:
+            print(f"  ⚠️  Data range is zero ({data_range:.2e})")
+            print("  ℹ️  Image may appear blank - check input data")  # noqa: RUF001
+    elif data_stats.std <= 0.0:
+        if verbose:
+            print("  ⚠️  Data has zero clipped dispersion")
+            print("  ℹ️  Auto-adjusting satpercent for better contrast")  # noqa: RUF001
         config.satpercent = 0.1
         adjusted = True
 
-    if config.bscale < 0.001 and config.bscale != 1.0:
+    if config.bscale < 0.001 and config.bscale != 1.0 and verbose:
         print(f"  ⚠️  bscale={config.bscale:.6f} is very small")
         print("  ℹ️  This will make the image very dark")  # noqa: RUF001
         print("  💡 Consider using bscale=1.0 unless intentional")
 
-    if adjusted:
+    if adjusted and verbose:
         print("  ✓ Parameters auto-adjusted for optimal results")
 
     return config
 
 
-def _scaling_objective(k: float, x0: float, x1: float, x2: float, n: float) -> float:
-    """Objective function for golden section search in image scaling."""
-    if abs(k) < 1e-10:
-        return _scaling_objective(1e-10, x0, x1, x2, n)
-
-    a1 = k * (x1 - x0) + 1
-    a2 = k * (x2 - x0) + 1
-    a1n = abs(a1**n)
-    da1 = abs(a1n - a2)
-
-    return da1 / abs(k)
-
-
 def compute_scaling_k(levels: tuple[float, float, float], noiselum: float) -> float:
-    """Compute the scaling factor `k` for given levels and target noise luminosity."""
-    x0, x1, x2 = levels
+    """Compute the positive scaling factor `k` for given levels and target noise luminosity.
+
+    Solves log10(k * (x1 - x0) + 1) / log10(k * (x2 - x0) + 1) = noiselum for k > 0,
+    equivalent to (k * dx1 + 1) ** (1 / noiselum) - (k * dx2 + 1) = 0.
+    Falls back to a positive log scale 1 / dx2 when no positive root exists.
+    """
+    x0, x1, x2 = float(levels[0]), float(levels[1]), float(levels[2])
+    dx1 = x1 - x0
+    dx2 = x2 - x0
+
+    if dx2 <= 0.0:
+        return 1.0
+
+    fallback = 1.0 / max(dx2, 1e-30)
 
     if abs(noiselum - 0.5) < 1e-6:
-        return (x2 - 2 * x1 + x0) / max((x1 - x0) ** 2, 1e-30)
+        if dx1 <= 0.0:
+            return fallback
+        k = (x2 - 2.0 * x1 + x0) / max(dx1**2, 1e-30)
+        return k if k > 0.0 else fallback
 
-    n = 1.0 / noiselum
-    try:
-        return abs(golden(lambda k_val: _scaling_objective(k_val, x0, x1, x2, n)))
-    except (ValueError, RuntimeError):
-        return 1.0 / max(x2 - x0, 1e-30)
+    if dx1 <= 0.0 or dx1 >= dx2:
+        return fallback
+
+    n = 1.0 / float(noiselum)
+    # f(0) = 0 and f'(0) = n * dx1 - dx2; a positive root exists iff the sign flips
+    # between k -> 0+ and k -> +inf.
+    if (n > 1.0 and n * dx1 < dx2) or (n < 1.0 and n * dx1 > dx2):
+
+        def f(k_val: float) -> float:
+            return float((k_val * dx1 + 1.0) ** n - (k_val * dx2 + 1.0))
+
+        k_lo = 1e-12 * fallback
+        k_hi = max(k_lo * 10.0, (dx2 / (dx1**n)) ** (1.0 / (n - 1.0)) * 2.0)
+
+        while f(k_lo) == 0.0 and k_lo < k_hi:
+            k_lo *= 10.0
+        while f(k_lo) * f(k_hi) > 0.0 and k_hi < 1e30:
+            k_hi *= 10.0
+
+        if f(k_lo) * f(k_hi) <= 0.0:
+            return float(brentq(f, k_lo, k_hi, rtol=1e-10))
+
+    return fallback
 
 
 def apply_scaling(
@@ -347,9 +380,9 @@ def rgb_to_image(rgb: NDArray[np.uint8], invert: bool = False) -> Image.Image:
 
     n_channels = data.shape[-1]
     if n_channels == 3:
-        img = Image.fromarray(data, mode="RGB")
+        img = Image.fromarray(data)
     elif n_channels == 1:
-        img = Image.fromarray(data[:, :, 0], mode="L")
+        img = Image.fromarray(data[:, :, 0])
     else:
         raise ValueError(f"Unexpected number of channels: {n_channels}")
 
@@ -520,9 +553,10 @@ class Trilogy:
         x0 = max(0, xc - sample_size // 2 + self.config.sampledx)
         x1 = min(nx, xc + sample_size // 2 + self.config.sampledx)
 
-        print(f"Determining scaling from {x1 - x0}x{y1 - y0} sample region")
-        if self.config.sampledx or self.config.sampledy:
-            print(f"  offset by ({self.config.sampledx}, {self.config.sampledy})")
+        if self.config.verbose:
+            print(f"Determining scaling from {x1 - x0}x{y1 - y0} sample region")
+            if self.config.sampledx or self.config.sampledy:
+                print(f"  offset by ({self.config.sampledx}, {self.config.sampledy})")
 
         unsatpercent = 1.0 - 0.01 * self.config.satpercent
 
@@ -536,11 +570,12 @@ class Trilogy:
             total = len(data_flat)
             valid = len(data_valid)
             nan_pct = ((total - valid) / max(total, 1)) * 100.0
-            if nan_pct > 10.0:
+            if self.config.verbose and nan_pct > 10.0:
                 print(f"  ⚠️  Warning: {nan_pct:.1f}% of pixels are NaN/Inf")
 
             if valid == 0:
-                print("  ❌ Error: All pixels are NaN/Inf - cannot determine scaling")
+                if self.config.verbose:
+                    print("  ❌ Error: All pixels are NaN/Inf - cannot determine scaling")
                 data_sorted = np.zeros(1, dtype=np.float32)
                 stats = ImageStats(mean=0.0, std=1.0, median=0.0, min_val=0.0, max_val=0.0, percentile_99=0.0)
             else:
@@ -565,8 +600,9 @@ class Trilogy:
             noiselum_ch = self.config.noiselums.get(channel, self.config.noiselum)
             self.ks[channel] = compute_scaling_k(self.levels[channel], noiselum_ch)
 
-            x0_lev, x1_lev, x2_lev = self.levels[channel]
-            print(f"  {channel}: {x0_lev:.6f}  {x1_lev:.6f}  {x2_lev:.6f}")
+            if self.config.verbose:
+                x0_lev, x1_lev, x2_lev = self.levels[channel]
+                print(f"  {channel}: {x0_lev:.6f}  {x1_lev:.6f}  {x2_lev:.6f}")
 
     def _process_region(
         self,
@@ -606,13 +642,15 @@ class Trilogy:
         # Assemble directly into a NumPy array; wrap as PIL once at the end.
         full_array = np.zeros((n_channels, ny, nx), dtype=np.uint8)
 
-        print(f"\nCreating {self.mode} image...")
+        if self.config.verbose:
+            print(f"\nCreating {self.mode} image...")
 
         for y in range(0, ny, stamp_size):
             y1 = min(y + stamp_size, ny)
             for x in range(0, nx, stamp_size):
                 x1 = min(x + stamp_size, nx)
-                print(f"  Processing region ({x}, {y}) -> ({x1}, {y1})")
+                if self.config.verbose:
+                    print(f"  Processing region ({x}, {y}) -> ({x1}, {y1})")
                 region = self._process_region(slice(y, y1), slice(x, x1))
                 full_array[:, y:y1, x:x1] = region
 
@@ -632,7 +670,8 @@ class Trilogy:
         if self.config.legend and self.mode == "RGB":
             img = self._add_legend(img)
 
-        print(f"\nSaving to {output_path}")
+        if self.config.verbose:
+            print(f"\nSaving to {output_path}")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         img.save(output_path)
 

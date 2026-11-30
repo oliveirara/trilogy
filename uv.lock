@@ -857,20 +857,20 @@ wheels = [
 
 [[package]]
 name = "trilogy"
-version = "1.1.0"
+version = "1.1.1"
 source = { editable = "." }
 dependencies = [
     { name = "astropy" },
-    { name = "deptry" },
     { name = "numpy" },
     { name = "pillow" },
-    { name = "pre-commit" },
     { name = "scipy" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "deptry" },
     { name = "mypy" },
+    { name = "pre-commit" },
     { name = "pytest" },
     { name = "pytest-cov" },
 ]
@@ -878,16 +878,16 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "astropy", specifier = ">=6.1.7" },
-    { name = "deptry", specifier = ">=0.23.1" },
     { name = "numpy", specifier = ">=2.2.4" },
     { name = "pillow", specifier = ">=11.2.1" },
-    { name = "pre-commit", specifier = ">=4.3.0" },
     { name = "scipy", specifier = ">=1.15.2" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "deptry", specifier = ">=0.23.1" },
     { name = "mypy", specifier = ">=1.18.2" },
+    { name = "pre-commit", specifier = ">=4.3.0" },
     { name = "pytest", specifier = ">=8.4.2" },
     { name = "pytest-cov", specifier = ">=7.0.0" },
 ]
